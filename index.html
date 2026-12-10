@@ -1043,7 +1043,7 @@
     .toast {
       position: fixed;
       left: 50%;
-      bottom: calc(78px + var(--safe-bottom));
+      bottom: calc(88px + var(--safe-bottom));
       transform: translateX(-50%) translateY(120px);
       z-index: 950;
       background: #1C1C1E;
@@ -1283,8 +1283,10 @@
       const state = {
         mode: 'demo', // 'demo' | 'drive'
         clientId: localStorage.getItem('ios_drive_client_id') || '759742448173-vl89k4adsqth08qmjrm2pn5vvbf30ed6.apps.googleusercontent.com',
-        accessToken: sessionStorage.getItem('ios_drive_token') || '',
-        tokenExpiresAt: Number(sessionStorage.getItem('ios_drive_token_exp') || 0),
+        accessToken: localStorage.getItem('ios_drive_token') || '',
+        tokenExpiresAt: Number(localStorage.getItem('ios_drive_token_exp') || 0),
+        userEmail: localStorage.getItem('ios_drive_user_email') || '',
+        wasConnected: localStorage.getItem('ios_drive_connected') === '1',
         tokenClient: null,
         tab: 'explore',
         currentFolderId: 'root',
@@ -1378,8 +1380,43 @@
         return !!state.accessToken && Date.now() < (state.tokenExpiresAt - 60000);
       }
 
+      function waitForGoogleGIS(timeoutMs) {
+        return new Promise(function (resolve) {
+          if (window.google && google.accounts && google.accounts.oauth2) {
+            resolve(true);
+            return;
+          }
+          const start = Date.now();
+          const iv = setInterval(function () {
+            if (window.google && google.accounts && google.accounts.oauth2) {
+              clearInterval(iv);
+              resolve(true);
+            } else if (Date.now() - start > (timeoutMs || 6000)) {
+              clearInterval(iv);
+              resolve(false);
+            }
+          }, 120);
+        });
+      }
+
+      async function fetchAndSaveUserEmail(token) {
+        try {
+          const res = await fetch(DRIVE_API + '/about?fields=user(emailAddress,displayName)', {
+            headers: { Authorization: 'Bearer ' + token }
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data && data.user && data.user.emailAddress) {
+              state.userEmail = data.user.emailAddress;
+              localStorage.setItem('ios_drive_user_email', state.userEmail);
+              updateModeUI();
+            }
+          }
+        } catch (e) {}
+      }
+
       function requestGoogleToken(promptMode) {
-        return new Promise(function (resolve, reject) {
+        return new Promise(async function (resolve, reject) {
           if (!state.clientId) {
             reject(new Error('Introduce tu Client ID de Google Cloud primero.'));
             return;
@@ -1388,12 +1425,13 @@
             reject(new Error('Google OAuth no funciona desde file://. Súbelo a GitHub Pages o Vercel (https://).'));
             return;
           }
-          if (!window.google || !google.accounts || !google.accounts.oauth2) {
+          const loaded = await waitForGoogleGIS(6000);
+          if (!loaded) {
             reject(new Error('No se cargó el servicio de Google. Comprueba tu conexión a internet y recarga.'));
             return;
           }
 
-          state.tokenClient = google.accounts.oauth2.initTokenClient({
+          const clientCfg = {
             client_id: state.clientId,
             scope: DRIVE_SCOPE,
             callback: function (resp) {
@@ -1403,22 +1441,33 @@
               }
               state.accessToken = resp.access_token;
               state.tokenExpiresAt = Date.now() + ((resp.expires_in || 3500) * 1000);
-              sessionStorage.setItem('ios_drive_token', state.accessToken);
-              sessionStorage.setItem('ios_drive_token_exp', String(state.tokenExpiresAt));
+              state.wasConnected = true;
+              localStorage.setItem('ios_drive_token', state.accessToken);
+              localStorage.setItem('ios_drive_token_exp', String(state.tokenExpiresAt));
+              localStorage.setItem('ios_drive_connected', '1');
+              if (!state.userEmail) fetchAndSaveUserEmail(state.accessToken);
               resolve(state.accessToken);
             },
             error_callback: function (err) {
               reject(new Error(err && err.type ? ('Error OAuth: ' + err.type) : 'Ventana de inicio de sesión cerrada o bloqueada.'));
             }
-          });
+          };
+          if (state.userEmail) clientCfg.hint = state.userEmail;
 
-          state.tokenClient.requestAccessToken({ prompt: promptMode || '' });
+          state.tokenClient = google.accounts.oauth2.initTokenClient(clientCfg);
+          const reqOpts = { prompt: promptMode !== undefined ? promptMode : '' };
+          if (state.userEmail) reqOpts.login_hint = state.userEmail;
+          state.tokenClient.requestAccessToken(reqOpts);
         });
       }
 
       async function ensureToken() {
         if (hasValidToken()) return state.accessToken;
-        return await requestGoogleToken('');
+        try {
+          return await requestGoogleToken('none');
+        } catch (silentErr) {
+          return await requestGoogleToken('');
+        }
       }
 
       async function driveFetch(path, options) {
@@ -1428,9 +1477,9 @@
         const res = await fetch(path.startsWith('http') ? path : (DRIVE_API + path), Object.assign({}, opts, { headers: headers }));
 
         if (res.status === 401) {
-          sessionStorage.removeItem('ios_drive_token');
+          localStorage.removeItem('ios_drive_token');
           state.accessToken = '';
-          const fresh = await requestGoogleToken('');
+          const fresh = await ensureToken();
           headers.Authorization = 'Bearer ' + fresh;
           const retry = await fetch(path.startsWith('http') ? path : (DRIVE_API + path), Object.assign({}, opts, { headers: headers }));
           if (!retry.ok) throw new Error('Error Drive (' + retry.status + ')');
@@ -1807,12 +1856,8 @@
       function folderSVG(size) {
         const s = size || 72;
         return '<svg width="' + s + '" height="' + Math.round(s * 0.84) + '" viewBox="0 0 84 70" fill="none">' +
-          '<defs>' +
-          '<linearGradient id="fBack" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#64C4FF"/><stop offset="100%" stop-color="#2FA0F6"/></linearGradient>' +
-          '<linearGradient id="fFront" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#76CEFF"/><stop offset="100%" stop-color="#1E90FF"/></linearGradient>' +
-          '</defs>' +
-          '<path d="M4 14C4 8.477 8.477 4 14 4H30.5C33.4 4 36.1 5.3 37.9 7.6L41.2 11.8H70C75.523 11.8 80 16.277 80 21.8V56C80 61.523 75.523 66 70 66H14C8.477 66 4 61.523 4 56V14Z" fill="url(#fBack)"/>' +
-          '<rect x="4" y="16" width="76" height="50" rx="10" fill="url(#fFront)"/>' +
+          '<path d="M4 14C4 8.477 8.477 4 14 4H30.5C33.4 4 36.1 5.3 37.9 7.6L41.2 11.8H70C75.523 11.8 80 16.277 80 21.8V56C80 61.523 75.523 66 70 66H14C8.477 66 4 61.523 4 56V14Z" fill="#46B3FF"/>' +
+          '<rect x="4" y="16" width="76" height="50" rx="10" fill="#1E90FF"/>' +
           '<path d="M4 26C4 20.477 8.477 16 14 16H70C75.523 16 80 20.477 80 26V27C80 21.477 75.523 17 70 17H14C8.477 17 4 21.477 4 27V26Z" fill="rgba(255,255,255,0.35)"/>' +
           '</svg>';
       }
@@ -1920,7 +1965,7 @@
         const isDemo = state.mode === 'demo';
         els.modeBanner.classList.toggle('show', isDemo);
         els.statusDot.classList.toggle('demo', isDemo);
-        els.accountLabel.textContent = isDemo ? 'Modo Demo' : 'Google Drive';
+        els.accountLabel.textContent = isDemo ? 'Modo Demo' : (state.userEmail ? state.userEmail.split('@')[0] : 'Google Drive');
       }
 
       // ---------- Navigation & Loading ----------
@@ -2754,7 +2799,7 @@
         localStorage.setItem('ios_drive_client_id', cid);
         els.connectDriveBtn.textContent = 'Conectando...';
         try {
-          await requestGoogleToken('consent');
+          await requestGoogleToken(state.wasConnected ? '' : 'consent');
           state.mode = 'drive';
           updateModeUI();
           els.welcomeScreen.classList.remove('open');
@@ -2844,14 +2889,46 @@
       applyTheme(state.theme);
       els.welcomeLogo.innerHTML = folderSVG(78);
 
-      if (hasValidToken() && state.clientId && location.protocol !== 'file:') {
-        state.mode = 'drive';
-        updateModeUI();
-        els.welcomeScreen.classList.remove('open');
-        loadFolder('root', [{ id: 'root', name: 'Mi Drive' }]);
-      } else {
+      (async function bootApp() {
+        if (state.clientId && location.protocol !== 'file:') {
+          if (hasValidToken()) {
+            state.mode = 'drive';
+            updateModeUI();
+            els.welcomeScreen.classList.remove('open');
+            loadFolder('root', [{ id: 'root', name: 'Mi Drive' }]);
+            return;
+          }
+          if (state.wasConnected) {
+            state.mode = 'drive';
+            updateModeUI();
+            els.welcomeScreen.classList.remove('open');
+            els.contentArea.innerHTML = '<div class="state-box"><div class="spinner"></div><p style="margin-top:14px">Reconectando con Google Drive...</p></div>';
+            try {
+              await requestGoogleToken('none');
+              loadFolder('root', [{ id: 'root', name: 'Mi Drive' }]);
+              return;
+            } catch (e) {
+              els.contentArea.innerHTML =
+                '<div class="state-box">' + folderSVG(68) +
+                '<h3>Sesión caducada</h3>' +
+                '<p>Por seguridad de Google, renueva el acceso con un toque para ver tu Drive.</p>' +
+                '<div style="margin-top:16px"><button class="btn btn-primary" id="quickReconnectBtn">Continuar con Google Drive</button></div></div>';
+              if ($('quickReconnectBtn')) {
+                $('quickReconnectBtn').onclick = async function () {
+                  try {
+                    await requestGoogleToken('');
+                    loadFolder('root', [{ id: 'root', name: 'Mi Drive' }]);
+                  } catch (err) {
+                    showToast(err.message);
+                  }
+                };
+              }
+              return;
+            }
+          }
+        }
         openWelcome(true);
-      }
+      })();
     })();
   </script>
 </body>
